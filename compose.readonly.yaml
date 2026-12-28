@@ -1,0 +1,8 @@
+services:
+  bot:
+    command: ["python", "-m", "morrow"]
+    environment:
+      SELF_EDIT: "false"
+  lab:
+    volumes:
+      - workspace:/work:ro
