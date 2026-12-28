@@ -111,8 +111,7 @@ class Context:
         )
         self.controls = {}
         self.grant = "talk"
-        self.worker = "main"
-        self.thread = None
+        self.concurrent = False
         self.reaction = None
         self.before_work = None
         self.finalizing_reply = False
@@ -130,19 +129,7 @@ class Context:
         if not self.chat_id:
             return []
         # Dependency IDs track deletion cascades, not sources the model has read.
-        if self.thread:
-            rows = self.store.db.execute(
-                """SELECT m.role,substr(m.text,1,2000) AS text,m.telegram_id,f.emoji FROM messages m
-                LEFT JOIN owner_feedback f ON f.message=m.id
-                WHERE m.chat_id=? AND EXISTS (
-                    SELECT 1 FROM json_each(m.deps) d JOIN sources s ON s.id=d.value
-                    WHERE json_extract(s.body,'$.thread')=? AND s.id<>?)
-                ORDER BY m.id DESC LIMIT ?""",
-                (self.chat_id, self.thread, self.sources[0]["id"], limit),
-            )
-            history = [dict(row) for row in reversed(rows.fetchall())]
-        else:
-            history = self.store.history(self.chat_id, limit=limit)
+        history = self.store.history(self.chat_id, limit=limit)
         return [
             {
                 "role": row["role"],
@@ -303,6 +290,8 @@ class Service:
         self.sync_jobs = None
         self.ui = None
         self.active_update = None
+        self.parallel = set()
+        self.delivery_lock = asyncio.Lock()
         self.stage = "читаю сообщение"
 
     def reconcile(self):
@@ -578,8 +567,6 @@ class Service:
             dict(row)
             for row in self.store.db.execute(
                 """SELECT id,json_extract(body,'$.file[0]') AS type,
-         json_extract(body,'$.thread') AS thread,json_extract(body,'$.worker') AS worker,
-         CASE WHEN json_extract(body,'$.thread') IS NOT NULL THEN substr(json_extract(body,'$.text'),1,180) END AS topic,
          json_extract(body,'$.received_at') AS received FROM sources WHERE json_extract(body,'$.sender_id')=?
          ORDER BY rowid DESC LIMIT 32""",
                 (chat_id,),
@@ -642,213 +629,199 @@ class Service:
             rows = self.pending_group()
             if not rows:
                 return await self.review_memory_change()
-            ids = [r["id"] for r in rows]
-            self.active_update = ids[0]
-            self.stage = "разбираю сообщение"
             try:
-                first = owned_message(json.loads(rows[0]["payload"]), self.cfg.owners)
-                album = first.get("media_group_id")
-                chat_id = rows[0]["chat_id"]
-                members = [owned_message(json.loads(r["payload"]), self.cfg.owners) for r in rows]
-                direct_text = "\n".join(direct(m) for m in members if direct(m))
-                excluded = (
-                    album
-                    and self.store.db.execute(
-                        "SELECT 1 FROM forgotten_albums WHERE chat_id=? AND album=?",
-                        (chat_id, album),
-                    ).fetchone()
-                )
-                intent = (
-                    Intent.plain("discard")
-                    if excluded
-                    else await self.classify(
-                        direct_text, chat_id, first.get("reply_to_message", {}).get("message_id")
-                    )
-                )
-                if intent.action == "discard":
-                    if album:
-                        with self.store.db:
-                            self.store.db.execute(
-                                "INSERT OR IGNORE INTO forgotten_albums VALUES(?,?)",
-                                (chat_id, album),
-                            )
-                    selected = [ids[0]]
-                    if album:
-                        selected = [
-                            r[0]
-                            for r in self.store.db.execute(
-                                """SELECT id FROM inbox WHERE chat_id=? AND
-                        coalesce(json_extract(payload,'$.message.media_group_id'),json_extract(payload,'$.edited_message.media_group_id'))=?""",
-                                (rows[0]["chat_id"], album),
-                            )
-                        ]
-                    self.store.forget(["u" + str(i) for i in selected])
-                    return True
-                announced = False
+                return await self.process_rows(rows)
+            finally:
+                while self.parallel:
+                    await asyncio.gather(*self.parallel)
+                self.active_update = None
 
-                async def before_work():
-                    nonlocal announced
-                    note = (intent.opening or "").strip()
-                    if (
-                        announced
-                        or not note
-                        or len(note) > 120
-                        or "\n" in note
-                        or intent.action not in {"talk", "remind", "repeat"}
-                        or not direct_text
-                    ):
-                        return
-                    announced = True
+    async def process_rows(self, rows, classified=None):
+        ids = [r["id"] for r in rows]
+        self.stage = "разбираю сообщение"
+        try:
+            first = owned_message(json.loads(rows[0]["payload"]), self.cfg.owners)
+            album = first.get("media_group_id")
+            chat_id = rows[0]["chat_id"]
+            members = [owned_message(json.loads(r["payload"]), self.cfg.owners) for r in rows]
+            direct_text = "\n".join(direct(m) for m in members if direct(m))
+            excluded = (
+                album
+                and self.store.db.execute(
+                    "SELECT 1 FROM forgotten_albums WHERE chat_id=? AND album=?",
+                    (chat_id, album),
+                ).fetchone()
+            )
+            intent = classified or (
+                Intent.plain("discard")
+                if excluded
+                else await self.classify(
+                    direct_text, chat_id, first.get("reply_to_message", {}).get("message_id")
+                )
+            )
+            if intent.action == "discard":
+                if album:
+                    with self.store.db:
+                        self.store.db.execute(
+                            "INSERT OR IGNORE INTO forgotten_albums VALUES(?,?)",
+                            (chat_id, album),
+                        )
+                selected = [ids[0]]
+                if album:
+                    selected = [
+                        r[0]
+                        for r in self.store.db.execute(
+                            """SELECT id FROM inbox WHERE chat_id=? AND
+                    coalesce(json_extract(payload,'$.message.media_group_id'),json_extract(payload,'$.edited_message.media_group_id'))=?""",
+                            (rows[0]["chat_id"], album),
+                        )
+                    ]
+                self.store.forget(["u" + str(i) for i in selected])
+                return True
+            announced = False
+
+            async def before_work():
+                nonlocal announced
+                note = (intent.opening or "").strip()
+                if (
+                    announced
+                    or not note
+                    or len(note) > 120
+                    or "\n" in note
+                    or intent.action not in {"talk", "remind", "repeat"}
+                    or not direct_text
+                ):
+                    return
+                announced = True
+                async with self.delivery_lock:
                     with self.store.db:
                         self.queue(
                             f"opening:{ids[0]}", note, [f"u{i}" for i in ids], chat_id=chat_id
                         )
-                    await self.drain(opening_id=f"opening:{ids[0]}:0")
+                    await self._drain(opening_id=f"opening:{ids[0]}:0", only=None)
 
-                if self.ui and any(
-                    m.get(k) for m in members for k in ("photo", "document", "voice", "audio")
+            if self.ui and any(
+                m.get(k) for m in members for k in ("photo", "document", "voice", "audio")
+            ):
+                await before_work()
+                if not announced:
+                    await self.ui.stage(
+                        chat_id,
+                        ids[0],
+                        "Распознаю голосовое"
+                        if first.get("voice") or first.get("audio")
+                        else "Читаю материал",
+                    )
+            async with asyncio.timeout(self.cfg.run_seconds * 2):
+                sources = [await self.archive(r) for r in rows]
+            m = first
+            if len(rows) == 1 and sources[0]["direct_voice"]:
+                m = {**m, "text": sources[0]["extraction"]}
+                direct_text = direct(m)
+                intent = await self.classify(direct_text, chat_id)
+                if intent.action == "discard":
+                    self.store.forget([sources[0]["id"]])
+                    return True
+            mode = (
+                "ingest" if intent.action == "store" and not first.get("sticker") else "interactive"
+            )
+            ctx = Context(self, mode, sources, explicit=intent.action in {"remind", "repeat"})
+            ctx.grant = intent.action
+            ctx.concurrent = classified is not None
+            ctx.allow_repeat = intent.action == "repeat"
+            ctx.allow_cancel = intent.action == "cancel"
+            ctx.controls = self.owner_tools(m, sources[0]["id"], intent) if len(rows) == 1 else {}
+            if self.ui:
+
+                async def progress(stage=None, text=None, action=None):
+                    if action:
+                        await self.ui.action(chat_id, action)
+                    if stage:
+                        await self.ui.stage(chat_id, ids[0], stage)
+                    if text:
+                        await self.ui.preview(chat_id, ids[0], text)
+
+                ctx.progress = progress
+                if intent.opening and not ctx.controls:
+                    ctx.before_work = before_work
+            self.stage = "работаю над ответом"
+            if (
+                classified is None
+                and mode == "interactive"
+                and intent.action not in {"forget", "discard"}
+            ):
+                self.active_update = ids[-1]
+            elif classified is not None:
+                ctx.presentation["reply_parameters"] = {
+                    "message_id": first["message_id"],
+                    "allow_sending_without_reply": True,
+                }
+            reply = await self.invoke(ctx)
+            refs = sorted(
+                {s["id"] for s in sources if self.store.source(s["id"])} | set(reply.evidence_ids)
+            )
+            direct_inputs = {s["id"] for s in sources if not s.get("forwarded")}
+            visible = [sid for sid in reply.evidence_ids if sid not in direct_inputs]
+            with self.store.db:
+                if reply.message or (
+                    (ctx.sticker or ctx.gif) and "forget_sources" not in ctx.controls
                 ):
-                    await before_work()
-                    if not announced:
-                        await self.ui.stage(
-                            chat_id,
-                            ids[0],
-                            "Распознаю голосовое"
-                            if first.get("voice") or first.get("audio")
-                            else "Читаю материал",
-                        )
-                async with asyncio.timeout(self.cfg.run_seconds * 2):
-                    sources = [await self.archive(r) for r in rows]
-                m = first
-                if len(rows) == 1 and sources[0]["direct_voice"]:
-                    m = {**m, "text": sources[0]["extraction"]}
-                    direct_text = direct(m)
-                    intent = await self.classify(direct_text, chat_id)
-                    if intent.action == "discard":
-                        self.store.forget([sources[0]["id"]])
-                        return True
-                mode = (
-                    "ingest"
-                    if intent.action == "store" and not first.get("sticker")
-                    else "interactive"
-                )
-                ctx = Context(self, mode, sources, explicit=intent.action in {"remind", "repeat"})
-                ctx.grant = intent.action
-                src = sources[0]
+                    self.queue(
+                        f"in:{ids[0]}",
+                        reply.message,
+                        refs + ctx.reply_deps,
+                        chat_id=chat_id,
+                        presentation={**ctx.presentation, "evidence": visible},
+                        following=reply.following_messages,
+                        sticker=ctx.sticker,
+                        gif=ctx.gif,
+                    )
                 if (
-                    mode == "interactive"
-                    and len(sources) == 1
-                    and src.get("direct_command")
-                    and not src.get("file")
-                    and not direct_text.startswith("/")
-                    and intent.action in {"talk", "develop"}
+                    ctx.reaction
+                    and self.ui
+                    and (
+                        mode == "interactive"
+                        or ctx.saved_ids.intersection(s["id"] for s in sources)
+                    )
                 ):
-                    ctx.worker = {"develop": "developer"}.get(intent.action, intent.worker)
-                    if ctx.worker != "main":
-                        previous = self.store.db.execute(
-                            """SELECT 1 FROM sources WHERE json_extract(body,'$.sender_id')=?
-                            AND json_extract(body,'$.worker')=? AND json_extract(body,'$.thread')=? LIMIT 1""",
-                            (chat_id, ctx.worker, intent.thread),
-                        ).fetchone()
-                        ctx.thread = intent.thread if previous else src["id"]
-                        src.update(worker=ctx.worker, thread=ctx.thread)
-                        with self.store.db:
-                            self.store.db.execute(
-                                "UPDATE sources SET body=? WHERE id=?", (pack(src), src["id"])
-                            )
-                        if previous:
-                            ctx.history = ctx.recent_messages()
-                        else:
-                            ctx.history = ctx.history[-3:]
-                ctx.allow_repeat = intent.action == "repeat"
-                ctx.allow_cancel = intent.action == "cancel"
-                ctx.controls = (
-                    self.owner_tools(m, sources[0]["id"], intent) if len(rows) == 1 else {}
-                )
-                if self.ui:
-
-                    async def progress(stage=None, text=None, action=None):
-                        if action:
-                            await self.ui.action(chat_id, action)
-                        if stage:
-                            await self.ui.stage(chat_id, ids[0], stage)
-                        if text:
-                            await self.ui.preview(chat_id, ids[0], text)
-
-                    ctx.progress = progress
-                    if intent.opening and not ctx.controls:
-                        ctx.before_work = before_work
-                self.stage = "работаю над ответом"
-                reply = await self.invoke(ctx)
-                refs = sorted(
-                    {s["id"] for s in sources if self.store.source(s["id"])}
-                    | set(reply.evidence_ids)
-                )
-                direct_inputs = {s["id"] for s in sources if not s.get("forwarded")}
-                visible = [sid for sid in reply.evidence_ids if sid not in direct_inputs]
-                with self.store.db:
-                    if reply.message or (
-                        (ctx.sticker or ctx.gif) and "forget_sources" not in ctx.controls
-                    ):
-                        self.queue(
-                            f"in:{ids[0]}",
-                            reply.message,
-                            refs + ctx.reply_deps,
-                            chat_id=chat_id,
-                            presentation={**ctx.presentation, "evidence": visible},
-                            following=reply.following_messages,
-                            sticker=ctx.sticker,
-                            gif=ctx.gif,
-                        )
-                    if (
-                        ctx.reaction
-                        and self.ui
-                        and (
-                            mode == "interactive"
-                            or ctx.saved_ids.intersection(s["id"] for s in sources)
-                        )
-                    ):
-                        self.store.db.execute(
-                            "INSERT OR IGNORE INTO reactions(event,chat,mid,emoji) VALUES(?,?,?,?)",
-                            (ids[0], chat_id, m["message_id"], ctx.reaction),
-                        )
-                    self.store.db.executemany(
-                        "UPDATE inbox SET status='done' WHERE id=? AND status='pending'",
-                        [(i,) for i in ids],
+                    self.store.db.execute(
+                        "INSERT OR IGNORE INTO reactions(event,chat,mid,emoji) VALUES(?,?,?,?)",
+                        (ids[0], chat_id, m["message_id"], ctx.reaction),
                     )
-            except Exception as exc:
-                record(self.store.root, "intake_failed", exc, update=ids[0])
-                log.error(
-                    "intake_failure update=%s error=%s frames=%s",
-                    ids[0],
-                    type(exc).__name__,
-                    [(f.name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)[-8:]],
+                self.store.db.executemany(
+                    "UPDATE inbox SET status='done' WHERE id=? AND status='pending'",
+                    [(i,) for i in ids],
                 )
-                permanent = (
-                    isinstance(exc, (ValueError, UnicodeError))
-                    or max(r["attempts"] for r in rows) >= 2
+        except Exception as exc:
+            record(self.store.root, "intake_failed", exc, update=ids[0])
+            log.error(
+                "intake_failure update=%s error=%s frames=%s",
+                ids[0],
+                type(exc).__name__,
+                [(f.name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)[-8:]],
+            )
+            permanent = (
+                isinstance(exc, (ValueError, UnicodeError)) or max(r["attempts"] for r in rows) >= 2
+            )
+            with self.store.db:
+                self.store.db.executemany(
+                    "UPDATE inbox SET attempts=attempts+1,status=?,ready=? WHERE id=?",
+                    [("failed" if permanent else "pending", self.clock() + 10, i) for i in ids],
                 )
-                with self.store.db:
-                    self.store.db.executemany(
-                        "UPDATE inbox SET attempts=attempts+1,status=?,ready=? WHERE id=?",
-                        [("failed" if permanent else "pending", self.clock() + 10, i) for i in ids],
+                if permanent:
+                    self.queue(
+                        f"err:{ids[0]}",
+                        addressed(
+                            self.cfg.address_by_chat.get(chat_id) or display_name(first),
+                            "не удалось обработать вложение."
+                            if any(first.get(k) for k in ("photo", "voice", "audio", "document"))
+                            else "не удалось обработать сообщение.",
+                        ),
+                        ["u" + str(i) for i in ids],
+                        chat_id=rows[0]["chat_id"],
                     )
-                    if permanent:
-                        self.queue(
-                            f"err:{ids[0]}",
-                            addressed(
-                                self.cfg.address_by_chat.get(chat_id) or display_name(first),
-                                "не удалось обработать вложение."
-                                if any(
-                                    first.get(k) for k in ("photo", "voice", "audio", "document")
-                                )
-                                else "не удалось обработать сообщение.",
-                            ),
-                            ["u" + str(i) for i in ids],
-                            chat_id=rows[0]["chat_id"],
-                        )
-            await self.drain()
-            return True
+        await self.drain()
+        return True
 
     async def review_memory_change(self, tid=None):
         db = self.store.db
@@ -1035,6 +1008,10 @@ class Service:
         )
 
     async def drain(self, *, opening_id=None, only=None):
+        async with self.delivery_lock:
+            await self._drain(opening_id=opening_id, only=only)
+
+    async def _drain(self, *, opening_id, only):
         db = self.store.db
         # An opening is useful only in the pass immediately before the work starts.
         if not only:

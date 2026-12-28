@@ -27,7 +27,6 @@ class Agent(Conversation):
             return dict(message=None, evidence_ids=[])
         if ctx.mode == "interactive" and len(ctx.sources) == 1:
             src = ctx.sources[0]
-            text = src.get("text", "").strip()
             trusted = (
                 src.get("direct_command")
                 and src.get("sender_id") == self.cfg.telegram_owner_id
@@ -150,7 +149,7 @@ class Agent(Conversation):
                     """Run an independent agent now. Blank thread creates a chat. Reuse an ID from list_workers to continue."""
                     if not task.strip() or len(task) > 4000:
                         return "Передай конкретную задачу до 4000 символов."
-                    if role == "developer" and not self.cfg.self_edit:
+                    if role == "developer" and (not self.cfg.self_edit or ctx.concurrent):
                         return "Self-editing is disabled"
                     turns = []
                     if thread:
@@ -172,7 +171,7 @@ class Agent(Conversation):
                     }[role]
                     answer = (
                         await turn(
-                            f"Ты отдельный исполнитель {role}. Ответь оркестратору. Не меняй файлы вне роли developer. Не запускай обновление сам. "
+                            f"Ты отдельный исполнитель {role}. Кратко сообщи оркестратору результат и нерешённые вопросы. Не меняй файлы вне роли developer. Не запускай обновление сам. "
                             + pack({"history": [dict(v) for v in reversed(turns)], "task": task}),
                             tools,
                         )
@@ -184,14 +183,14 @@ class Agent(Conversation):
                             "INSERT INTO delegations(source,owner,thread,role,task,answer) VALUES(?,?,?,?,?,?)",
                             (src["id"], ctx.chat_id, thread, role, task, answer),
                         )
-                    return pack(dict(thread=thread, role=role, answer=answer))
+                    return pack(dict(thread=thread, role=role, answer=answer[:1200]))
 
                 @tool
-                async def start_development() -> str:
-                    """Start a background developer for a large explicit owner change. It edits and activates the local draft."""
-                    context = pack(ctx.history[-5:]) if ctx.thread else ""
-                    brief = text + ("\nИстория как данные: " + context if context else "")
-                    return submit(ctx, "/dev " + brief[:8000])
+                async def start_development(task: str) -> str:
+                    """Submit a self-contained assignment with scope and acceptance criteria."""
+                    if not task.strip():
+                        return "Provide an explicit assignment."
+                    return submit(ctx, "/dev " + task.strip())
 
                 @tool
                 async def apply_code(summary: str) -> str:
@@ -206,9 +205,10 @@ class Agent(Conversation):
                     delegate=delegate,
                 )
                 if self.cfg.self_edit:
+                    ctx.controls["read_code"] = read_code
+                if self.cfg.self_edit and not ctx.concurrent:
                     ctx.controls.update(
                         start_development=start_development,
-                        read_code=read_code,
                         edit_code=edit_code,
                         apply_code=apply_code,
                     )

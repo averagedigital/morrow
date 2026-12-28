@@ -110,30 +110,60 @@ async def test_network_timeout_does_not_stop_polling_or_advance_offset():
     assert accepted == [{"update_id": 9}]
 
 
-@pytest.mark.parametrize("reply", [None, "сейчас разбираюсь"])
-async def test_new_question_while_busy_is_decided_by_model(tmp_path, reply):
+async def test_busy_orchestrator_handles_questions_and_queues_changes(tmp_path):
+    import json
     from unittest.mock import AsyncMock
 
     from test_service import Telegram, envelope
 
     from morrow.config import Settings
-    from morrow.runtime import aside
+    from morrow.intent import Intent
+    from morrow.runtime import pulse
     from morrow.service import Service
     from morrow.store import Store
 
-    agent = SimpleNamespace(quick_reply=AsyncMock(return_value=reply))
-    io = Telegram()
+    release = asyncio.Event()
+    calls = []
+
+    async def run(ctx):
+        text = ctx.sources[0]["text"]
+        calls.append(text)
+        if text != "second":
+            await release.wait()
+        return dict(message=text, evidence_ids=[])
+
+    async def classify(text, *args):
+        return Intent.plain("develop" if text == "change" else "talk")
+
+    agent = SimpleNamespace(run=run, intent=AsyncMock(side_effect=classify))
     svc = Service(
-        Settings(telegram_owner_id=27, telegram_bot_token="fake"), Store(tmp_path), io, agent
+        Settings(telegram_owner_id=27, telegram_bot_token="fake"),
+        Store(tmp_path),
+        Telegram(),
+        agent,
     )
-    svc.accept(envelope(12, "работай"))
-    svc.accept(envelope(13, "ты тут"))
-    svc.active_update = 12
-    await aside(svc, 12, 12)
-    rows = dict(svc.store.db.execute("SELECT id,status FROM inbox"))
-    assert rows == {12: "pending", 13: "done" if reply else "pending"}
-    assert bool(io.sent) == bool(reply)
-    assert agent.quick_reply.await_args.args[0]["question"] == "ты тут"
+    for i, text in enumerate(["long", "first", "change", "second"], 12):
+        svc.accept(envelope(i, text))
+    task = asyncio.create_task(pulse(svc))
+    primary = asyncio.create_task(svc.process())
+    try:
+        async with asyncio.timeout(4):
+            while not svc.io.sent:
+                await asyncio.sleep(0.01)
+        assert svc.io.sent == ["second"]
+        assert sorted(calls) == ["first", "long", "second"]
+        layout = svc.store.db.execute(
+            "SELECT presentation FROM outbox WHERE id='in:15:0'"
+        ).fetchone()
+        assert json.loads(layout[0])["reply_parameters"]["message_id"] == 15
+        release.set()
+        await asyncio.wait_for(primary, 2)
+        assert sorted(svc.io.sent) == ["first", "long", "second"]
+        assert [row["id"] for row in svc.pending_group()] == [14]
+    finally:
+        task.cancel()
+        primary.cancel()
+        await asyncio.gather(task, primary, return_exceptions=True)
 
 
 def test_diagnostics_survive_restart_without_exception_content(tmp_path):

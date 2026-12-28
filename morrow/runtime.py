@@ -13,7 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .agent import Agent
 from .config import Settings
-from .diagnostics import recent, record
+from .diagnostics import record
 from .dream import run as dream
 from .jobs import results
 from .service import Context, Service, owned_message
@@ -107,57 +107,50 @@ class Schedule:
             )
 
 
-async def aside(service, uid, seen):
-    db = service.store.db
-    row = db.execute(
-        "SELECT * FROM inbox WHERE id>? AND status='pending' ORDER BY id LIMIT 1", (seen,)
-    ).fetchone()
-    if not row:
-        return seen
-    update = json.loads(row["payload"])
-    m = owned_message(update, service.cfg.owners)
-    if (
-        not m
-        or "message" not in update
-        or not m.get("text")
-        or m.get("forward_origin")
-        or m.get("media_group_id")
-        or m["text"].startswith("/")
-    ):
-        return row["id"]
-    chat = m["chat"]["id"]
-    answer = await service.agent.quick_reply(
-        dict(
-            question=m["text"],
-            activity=service.stage,
-            events=recent(service.store.root, 6),
-            history=[(r["role"], r["text"]) for r in service.store.history(chat, limit=6)],
+async def concurrent_turn(service, row):
+    try:
+        update = json.loads(row["payload"])
+        m = owned_message(update, service.cfg.owners)
+        if (
+            not m
+            or "message" not in update
+            or not m.get("text")
+            or m.get("forward_origin")
+            or m.get("media_group_id")
+            or m["text"].startswith("/")
+            or row["ready"] > service.clock()
+        ):
+            return
+        intent = await service.classify(
+            m["text"], m["chat"]["id"], m.get("reply_to_message", {}).get("message_id")
         )
-    )
-    if answer and answer.strip() and service.active_update == uid:
-        with db:
-            src = await service.archive(row)
-            service.queue(f"in:{row['id']}", answer, [src["id"], f"u{uid}"], chat_id=chat)
-            db.execute("UPDATE inbox SET status='done' WHERE id=?", (row["id"],))
-        await service.drain(only=f"in:{row['id']}:0")
-    return row["id"]
+        # Leave controls and development on the serial path.
+        if intent.action == "talk":
+            await service.process_rows([row], classified=intent)
+    except Exception as exc:
+        record(service.store.root, "concurrent_turn_failed", exc)
 
 
 async def pulse(service):
     previous = seen = None
-    while True:
-        (service.store.root / "heartbeat").touch()
-        uid = service.active_update
-        if uid != previous:
-            previous = seen = uid
-        if uid is not None:
-            try:
-                async with asyncio.timeout(18):
-                    seen = await aside(service, uid, seen)
-            except Exception as exc:
-                record(service.store.root, "aside_failed", exc)
-                seen = service.store.db.execute("SELECT max(id) FROM inbox").fetchone()[0] or uid
-        await asyncio.sleep(1)
+    running = service.parallel
+    async with asyncio.TaskGroup() as group:
+        while True:
+            (service.store.root / "heartbeat").touch()
+            uid = service.active_update
+            if uid != previous:
+                previous = seen = uid
+            if uid is not None and len(running) < 3:
+                rows = service.store.db.execute(
+                    "SELECT * FROM inbox WHERE id>? AND status='pending' ORDER BY id LIMIT ?",
+                    (seen, 3 - len(running)),
+                ).fetchall()
+                for row in rows:
+                    seen = row["id"]
+                    task = group.create_task(concurrent_turn(service, row))
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+            await asyncio.sleep(0.2 if uid is not None else 0.5)
 
 
 async def worker(service):
