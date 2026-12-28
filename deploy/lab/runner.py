@@ -12,6 +12,7 @@ from model import complete
 
 SOCKET = Path("/run/lab/worker.sock")
 guard = asyncio.Semaphore(4)
+model_guard = asyncio.Semaphore(2)
 
 
 async def invoke(command, data, cwd, timeout, callback=""):
@@ -44,7 +45,7 @@ async def handle(reader, writer):
     try:
         request = json.loads(await asyncio.wait_for(reader.readline(), 5))
         if request["operation"] == "model":
-            async with guard:
+            async with model_guard:
                 result = await asyncio.to_thread(complete, request)
         elif request["operation"] == "freehand":
             if guard.locked():
