@@ -12,10 +12,12 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .agent import Agent
+from .brief import run as summarize
 from .config import Settings
 from .diagnostics import record
 from .dream import run as dream
 from .jobs import results
+from .lab import clear_archives
 from .service import Context, Service, owned_message
 from .speech import Speech
 from .store import Store
@@ -186,6 +188,7 @@ async def run():
     if cfg.telegram_second_owner_id:
         raise ValueError("one owner required")
     os.umask(0o077)
+    clear_archives()
     store = Store(cfg.data_dir)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -212,6 +215,7 @@ async def run():
                 ingress,
                 worker(service),
                 pulse(service),
+                summarize(service),
                 dream(service),
                 stop.wait(),
             )

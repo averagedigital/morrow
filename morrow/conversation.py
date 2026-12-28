@@ -4,6 +4,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,7 @@ from langchain_core.tools import tool
 from langchain_core.utils.json import parse_partial_json
 from langsmith import tracing_context
 
+from .brief import context, replies
 from .chat import chat_tools
 from .intent import INSTRUCTION, Intent
 from .model import FreeHandModel
@@ -458,15 +460,7 @@ class Agent:
             "own_style_examples": ctx.style_examples,
             "sources": data,
             "recent_history": ctx.history,
-            "reply_to": [
-                dict(row)
-                for s in ctx.sources
-                if (mid := (s["metadata"].get("reply_to_message") or {}).get("message_id"))
-                for row in ctx.store.db.execute(
-                    "SELECT text FROM outbox WHERE telegram_id=? AND chat_id=? AND status='sent'",
-                    (mid, ctx.chat_id),
-                )
-            ],
+            "reply_to": replies(ctx.store, ctx.chat_id, ctx.sources),
             "topic": ctx.topic,
             "changed_shared_records": ctx.memory_changes,
             "topic_evidence": [
@@ -487,7 +481,33 @@ class Agent:
             and self.use_freehand
             and "diagnostics" in ctx.controls
         ):
-            from .lab import turn
+            from .lab import SOCKET_DIR, turn
+
+            archives = []
+
+            @tool
+            async def history_md() -> str:
+                """Export older messages to a temporary Markdown file for local shell search."""
+                with NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=SOCKET_DIR,
+                    prefix="history-",
+                    suffix=".md",
+                    delete=False,
+                ) as file:
+                    archives.append(Path(file.name))
+                    for row in ctx.store.db.execute(
+                        """SELECT role,telegram_id,text FROM messages WHERE chat_id=? AND id <= (
+                        SELECT id FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 1 OFFSET 20)
+                        ORDER BY id""",
+                        (ctx.chat_id, ctx.chat_id),
+                    ):
+                        file.write(f"## {row['role']} · {row['telegram_id']}\n\n{row['text']}\n\n")
+                return file.name
+
+            tools.append(history_md)
+            payload.update(context(ctx.store, ctx.chat_id, ctx.sources[0]["id"]))
 
             ctx.finalizing_reply = True
             payload["memory"] = {
@@ -505,7 +525,11 @@ class Agent:
                 "[bubble] между репликами, не больше двух раз. для ответа только реакцией, "
                 "стикером, гифкой или правкой верни только [silent] после успешного выбора"
             )
-            answer = await turn(prompt, tools)
+            try:
+                answer = await turn(prompt, tools)
+            finally:
+                for archive in archives:
+                    archive.unlink(missing_ok=True)
             if answer.strip() == "[silent]" and (
                 ctx.reaction or ctx.sticker or ctx.gif or ctx.edited_reply
             ):

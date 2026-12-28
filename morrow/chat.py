@@ -101,6 +101,9 @@ def chat_tools(ctx):
             deps = pack(store.dependencies(json.loads(row["deps"]) + list(ctx.seen)))
             if not await ctx.service.io.edit(chat, message_id, text):
                 return {"error": "Telegram rejected edit"}
+            from .lab import clear_archives
+
+            clear_archives()
             with db:
                 db.execute(
                     "UPDATE messages SET text=?,deps=? WHERE id=?",

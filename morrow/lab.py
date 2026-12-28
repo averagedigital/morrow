@@ -6,6 +6,13 @@ from pathlib import Path
 from .diagnostics import record
 from .store import pack
 
+SOCKET_DIR = Path("/run/lab")
+
+
+def clear_archives():
+    for path in SOCKET_DIR.glob("history-*.md"):
+        path.unlink(missing_ok=True)
+
 
 async def request(operation, **fields):
     async with asyncio.timeout(850 if operation == "freehand" else 60):
@@ -27,7 +34,7 @@ async def turn(prompt, tools):
     from uuid import uuid4
 
     allowed = {t.name: t for t in tools if t.name != "stream_answer"}
-    path = Path("/run/lab") / (uuid4().hex + ".sock")
+    path = SOCKET_DIR / (uuid4().hex + ".sock")
     lock = asyncio.Lock()
 
     async def call(reader, writer):

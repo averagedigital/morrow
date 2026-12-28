@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,chat_id INTEGER,text TEXT,
  refs TEXT,telegram_id INTEGER,origin TEXT,presentation TEXT);
 CREATE TABLE IF NOT EXISTS reactions(event INTEGER PRIMARY KEY,chat INTEGER,mid INTEGER,emoji TEXT,attempts INTEGER DEFAULT 0,ready REAL DEFAULT 0,status TEXT DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT);
+CREATE TRIGGER IF NOT EXISTS brief_delete AFTER DELETE ON messages BEGIN
+ DELETE FROM kv WHERE k='brief:'||OLD.chat_id;
+END;
+CREATE TRIGGER IF NOT EXISTS brief_edit AFTER UPDATE OF text ON messages BEGIN
+ DELETE FROM kv WHERE k='brief:'||OLD.chat_id;
+END;
 """
 
 
@@ -280,6 +286,9 @@ class Store:
                 self.db.execute("DELETE FROM dirty WHERE path=?", (name,))
 
     def forget(self, ids):
+        from .lab import clear_archives
+
+        clear_archives()
         ids = set(ids)
         if not ids:
             raise ValueError("missing source")

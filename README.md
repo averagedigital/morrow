@@ -55,6 +55,10 @@ docker compose -f compose.yaml -f compose.readonly.yaml up -d --build --wait
 
 Morrow supports text, images, local voice transcription, synthesized English and Russian voice replies, saved stickers and GIFs, reactions and multi-message replies. Voice input downloads the multilingual Tiny model on first use. Web search depends on the selected model and account. A follow-up is a model decision. Use an explicit reminder for a specific time.
 
+The orchestrator can handle up to three additional questions during a long turn. Changes to the shared draft run one at a time. Direct text conversations include the latest 20 messages, a rolling summary and a short list of open tasks. Background summaries use the signed-in model.
+
+For older messages the orchestrator can run `morrow-tool history_md` in its shell. The command returns a Markdown file path. The file is shared with the lab for the duration of the turn and removed on completion or at the next startup after an interruption.
+
 ## Controls and storage
 
 | Setting | Default | Effect |
@@ -70,7 +74,7 @@ Explicit reminders follow the requested schedule. Restart with the same Compose 
 - **store** contains the SQLite database, media, memory, bounded event logs, speech models and local releases.
 - **workspace** contains editable application code, tests and prompts.
 - **home** holds FreeHand authorization, sessions and agent-created files.
-- **socket** carries local tool calls.
+- **socket** carries local tool calls and temporary conversation exports.
 
 Back up the first three volumes together while the services are stopped. Keep backups private. Normal shutdown with `docker compose down` retains volumes. Removing volumes erases state. The supervisor checks syntax and watches startup, retaining the previous release for startup rollback. It cannot undo data changes or detect every behavior regression. Local releases take precedence over a newly built image. Use read-only mode to boot the packaged version for recovery.
 
