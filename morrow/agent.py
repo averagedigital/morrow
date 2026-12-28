@@ -7,7 +7,7 @@ from langchain_core.tools import tool
 from .conversation import Agent as Conversation
 from .diagnostics import recent
 from .intent import Intent
-from .jobs import edit_code, read_code, submit
+from .jobs import busy, edit_code, read_code, submit
 from .lab import turn
 from .research import search
 from .store import pack
@@ -39,6 +39,9 @@ class Agent(Conversation):
             )
         if ctx.mode == "interactive" and not ctx.controls:
             if len(ctx.sources) == 1 and trusted:
+
+                def can_edit():
+                    return self.cfg.self_edit and not ctx.concurrent and not busy(ctx.store.root)
 
                 @tool
                 async def diagnostics(version: str = "", limit: int = 30) -> str:
@@ -149,7 +152,7 @@ class Agent(Conversation):
                     """Run an independent agent now. Blank thread creates a chat. Reuse an ID from list_workers to continue."""
                     if not task.strip() or len(task) > 4000:
                         return "Передай конкретную задачу до 4000 символов."
-                    if role == "developer" and (not self.cfg.self_edit or ctx.concurrent):
+                    if role == "developer" and not can_edit():
                         return "Self-editing is disabled"
                     turns = []
                     if thread:
@@ -206,7 +209,7 @@ class Agent(Conversation):
                 )
                 if self.cfg.self_edit:
                     ctx.controls["read_code"] = read_code
-                if self.cfg.self_edit and not ctx.concurrent:
+                if can_edit():
                     ctx.controls.update(
                         start_development=start_development,
                         edit_code=edit_code,

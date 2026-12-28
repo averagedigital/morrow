@@ -16,7 +16,7 @@ from .brief import run as summarize
 from .config import Settings
 from .diagnostics import record
 from .dream import run as dream
-from .jobs import results
+from .jobs import promote, results
 from .lab import clear_archives
 from .service import Context, Service, owned_message
 from .speech import Speech
@@ -155,17 +155,23 @@ async def pulse(service):
             await asyncio.sleep(0.2 if uid is not None else 0.5)
 
 
+async def report_jobs(service):
+    while True:
+        await results(service)
+        await asyncio.sleep(10)
+
+
 async def worker(service):
     last_sync = 0
     next_consolidate = time.monotonic() + 300
     while True:
         try:
+            promote(service)
             busy = await service.process()
         finally:
             service.active_update = None
         now = time.monotonic()
         if now - last_sync >= 10:
-            results(service)
             service.reconcile()
             last_sync = now
         if not busy and now >= next_consolidate:
@@ -216,6 +222,7 @@ async def run():
                 worker(service),
                 pulse(service),
                 summarize(service),
+                report_jobs(service),
                 dream(service),
                 stop.wait(),
             )

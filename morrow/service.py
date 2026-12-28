@@ -632,6 +632,9 @@ class Service:
             try:
                 return await self.process_rows(rows)
             finally:
+                # Stop taking new parallel questions while a release waits for the draft.
+                if (self.store.root / "jobs" / f"u{rows[0]['id']}.job").exists():
+                    self.active_update = None
                 while self.parallel:
                     await asyncio.gather(*self.parallel)
                 self.active_update = None

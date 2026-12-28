@@ -98,3 +98,65 @@ async def test_terminal_archive_lifetime(svc, tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     await svc.invoke(Context(svc, "interactive", [svc.store.source("u1")]))
     assert paths and not paths[0].exists()
+
+
+async def test_release_result_is_reviewed_once(svc, tmp_path):
+    from morrow.jobs import results
+
+    async def review(messages):
+        data = messages[-1][1]
+        assert "raw report" in data and "original proposal" in data
+        assert "calendar filter" in data and '"active":"u1"' in data
+        return SimpleNamespace(content="reviewed result")
+
+    svc.agent.model = SimpleNamespace(ainvoke=review)
+    for folder in ("results", "versions", "jobs"):
+        (tmp_path / folder).mkdir(exist_ok=True)
+    (tmp_path / "versions/active").write_text('["u1","app"]')
+    (tmp_path / "jobs/u1.ready").write_text("/dev calendar filter")
+    (tmp_path / "results/u1.done").write_text("raw report")
+    await results(svc)
+    await results(svc)
+    rows = svc.store.db.execute("select text from outbox where status='pending'")
+    assert [r[0] for r in rows] == ["reviewed result"]
+
+
+async def test_no_report_after_source_is_forgotten(svc, tmp_path):
+    from morrow.jobs import results
+
+    async def review(messages):
+        svc.store.db.execute("delete from sources where id='u1'")
+        return SimpleNamespace(content="reviewed result")
+
+    svc.agent.model = SimpleNamespace(ainvoke=review)
+    (tmp_path / "results").mkdir(exist_ok=True)
+    (tmp_path / "results/u1.done").write_text("raw report")
+    await results(svc)
+    assert not svc.store.db.execute("select 1 from outbox where status='pending'").fetchone()
+
+
+async def test_release_does_not_wait_for_reports(svc, tmp_path):
+    from morrow.jobs import promote
+
+    (tmp_path / "jobs").mkdir(exist_ok=True)
+    job = tmp_path / "jobs/u7.job"
+    job.write_text("/apply change")
+    svc.store.db.execute("insert into inbox(id,received,status) values(7,1,'done')")
+    promote(svc)
+    assert job.with_suffix(".ready").read_text() == "/apply change"
+
+
+async def test_failed_review_is_visible_without_replaying_work(svc, tmp_path):
+    from morrow.brief import context
+    from morrow.jobs import results
+
+    async def unavailable(messages):
+        raise TimeoutError
+
+    svc.agent.model = SimpleNamespace(ainvoke=unavailable)
+    (tmp_path / "results").mkdir(exist_ok=True)
+    (tmp_path / "results/u1.done").write_text("private output")
+    await results(svc)
+    assert svc.store.value("received:u1") is None
+    assert context(svc.store, 27, "u2")["report_errors"] == ["u1"]
+    assert not svc.store.db.execute("select 1 from outbox where status='pending'").fetchone()

@@ -36,6 +36,14 @@ def context(store, chat, source):
         active_tasks=tasks,
         pending_requests=pending,
         running_jobs=jobs[:8],
+        report_errors=[
+            row[0].removeprefix("report_failed:")
+            for row in db.execute(
+                """SELECT k FROM kv JOIN sources ON k='report_failed:'||sources.id
+                   WHERE v=? ORDER BY kv.rowid DESC LIMIT 3""",
+                (str(chat),),
+            )
+        ],
     )
 
 

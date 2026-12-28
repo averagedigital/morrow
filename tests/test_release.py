@@ -85,3 +85,22 @@ async def test_parallel_question_cannot_release_another_turns_draft(tmp_path, mo
     ctx = Context(svc, "interactive", [src])
     ctx.concurrent = True
     assert (await svc.invoke(ctx)).message == "ok"
+
+
+async def test_active_background_job_reserves_the_draft(tmp_path, monkeypatch):
+    cfg = Settings(telegram_owner_id=27, telegram_bot_token="fixture", self_edit=True)
+    svc = Service(cfg, Store(tmp_path), None, Agent(cfg))
+    (tmp_path / "jobs").mkdir(exist_ok=True)
+    (tmp_path / "jobs/u1.ready").write_text("/dev change")
+
+    async def turn(prompt, tools):
+        names = {t.name for t in tools}
+        assert {"development_status", "read_code"} <= names
+        assert not {"start_development", "edit_code", "apply_code"} & names
+        return "busy"
+
+    monkeypatch.setattr("morrow.lab.turn", turn)
+    src = dict(
+        id="u2", sender_id=27, text="status", direct_command=True, metadata={}, extraction=""
+    )
+    assert (await svc.invoke(Context(svc, "interactive", [src]))).message == "busy"
