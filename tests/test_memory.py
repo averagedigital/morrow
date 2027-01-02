@@ -160,3 +160,52 @@ async def test_failed_review_is_visible_without_replaying_work(svc, tmp_path):
     assert svc.store.value("received:u1") is None
     assert context(svc.store, 27, "u2")["report_errors"] == ["u1"]
     assert not svc.store.db.execute("select 1 from outbox where status='pending'").fetchone()
+
+
+async def test_report_distinguishes_pointer_from_running_code(svc, tmp_path):
+    import json
+    from pathlib import Path
+
+    from morrow import jobs
+
+    observed = []
+
+    async def review(messages):
+        observed.append(json.loads(messages[-1][1]))
+        return SimpleNamespace(content="reviewed")
+
+    svc.agent.model = SimpleNamespace(ainvoke=review)
+    (tmp_path / "versions").mkdir(exist_ok=True)
+    (tmp_path / "versions/active").write_text('["u1","app"]')
+    (tmp_path / "heartbeat").touch()
+    (tmp_path / "results").mkdir(exist_ok=True)
+    (tmp_path / "results/u1.done").write_text("worker finished")
+    await jobs.results(svc)
+    data = observed[0]
+    assert data["running"] == Path(jobs.__file__).resolve().parents[1].name
+    assert data["active"] == "u1" and data["activation_confirmed"] is False
+    assert data["heartbeat_at"] == (tmp_path / "heartbeat").stat().st_mtime
+
+
+def test_invalid_pointer_cannot_confirm_activation(tmp_path):
+    from morrow.jobs import release_state
+
+    (tmp_path / "versions").mkdir()
+    for data in ("", "[]", "{}", '[""]', '["u4",42]'):
+        (tmp_path / "versions/active").write_text(data)
+        state = release_state(tmp_path)
+        assert state["active"] is None and state["pointer_error"]
+
+
+async def test_release_status_flags_links_even_if_target_matches(svc, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from morrow import jobs
+
+    draft = tmp_path / "draft"
+    (draft / "morrow").mkdir(parents=True)
+    (draft / "morrow/jobs.py").symlink_to(Path(jobs.__file__))
+    monkeypatch.setattr(jobs, "WORK", draft)
+    _, status = jobs.runtime_tools(tmp_path, svc.store.db, lambda: "idle")
+    assert "morrow/jobs.py" in json.loads(await status.ainvoke({}))["unapplied"]
