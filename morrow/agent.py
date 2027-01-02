@@ -1,13 +1,10 @@
-import json
-import shutil
 from typing import Literal
 
 from langchain_core.tools import tool
 
 from .conversation import Agent as Conversation
-from .diagnostics import recent
 from .intent import Intent
-from .jobs import busy, edit_code, read_code, submit
+from .jobs import busy, edit_code, read_code, runtime_tools, submit
 from .lab import turn
 from .research import search
 from .store import pack
@@ -43,28 +40,9 @@ class Agent(Conversation):
                 def can_edit():
                     return self.cfg.self_edit and not ctx.concurrent and not busy(ctx.store.root)
 
-                @tool
-                async def diagnostics(version: str = "", limit: int = 30) -> str:
-                    """Inspect local runtime events and failure stacks across versions. Empty version selects all."""
-                    return pack(
-                        dict(
-                            events=recent(ctx.store.root, limit, version),
-                            diagnostic_hints=json.loads(ctx.store.value("dream:lessons", "[]")),
-                            last_comparison=json.loads(ctx.store.value("dream:comparison", "null")),
-                            storage=dict(
-                                database_bytes=(ctx.store.root / "app.sqlite").stat().st_size,
-                                free_bytes=shutil.disk_usage(ctx.store.root).free,
-                            ),
-                            last_poll=ctx.store.value("poll_ok"),
-                            activity=ctx.service.stage,
-                            inbox=dict(
-                                db.execute("SELECT status,count(*) FROM inbox GROUP BY status")
-                            ),
-                            outbox=dict(
-                                db.execute("SELECT status,count(*) FROM outbox GROUP BY status")
-                            ),
-                        )
-                    )
+                diagnostics, development_status = runtime_tools(
+                    ctx.store.root, db, lambda: ctx.service.stage
+                )
 
                 @tool
                 async def send_update(text: str) -> str:
@@ -83,46 +61,6 @@ class Agent(Conversation):
                     return db.execute(
                         "SELECT status FROM outbox WHERE id=?", (key + ":0",)
                     ).fetchone()[0]
-
-                @tool
-                async def development_status() -> str:
-                    """Inspect the most recent local releases and pending edits."""
-                    root = ctx.store.root
-                    reports = []
-                    jobs = (root / "jobs").glob("u*.*")
-                    for job in sorted(jobs, key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
-                        done = root / "results" / job.with_suffix(".done").name
-                        stage = done.with_suffix(".stage")
-                        state = (
-                            done.read_text()
-                            if done.exists()
-                            else stage.read_text()
-                            if stage.exists()
-                            else "ожидает запуска"
-                        )
-                        reports.append({"job": job.stem, "status": state[:1200]})
-                    from pathlib import Path
-
-                    from .jobs import WORK
-
-                    active = Path(__file__).resolve().parents[1]
-                    pointer = root / "versions" / "active"
-                    draft = []
-                    for file in WORK.glob("*/*"):
-                        original = active / file.relative_to(WORK)
-                        if file.is_file() and (
-                            not original.exists() or file.read_bytes() != original.read_bytes()
-                        ):
-                            draft.append(str(file.relative_to(WORK)))
-                    return pack(
-                        {
-                            "running": active.name,
-                            "active_and_backup": pointer.read_text() if pointer.exists() else "app",
-                            "unapplied": sorted(draft),
-                            "recent": reports,
-                            "events": recent(root, 12),
-                        }
-                    )
 
                 db.execute("""CREATE TABLE IF NOT EXISTS delegations(
                     id INTEGER PRIMARY KEY, source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -170,7 +108,7 @@ class Agent(Conversation):
                     tools = {
                         "research": [web_search],
                         "analysis": [],
-                        "developer": [read_code, edit_code],
+                        "developer": [read_code, edit_code, diagnostics, development_status],
                     }[role]
                     answer = (
                         await turn(

@@ -104,3 +104,62 @@ async def test_active_background_job_reserves_the_draft(tmp_path, monkeypatch):
         id="u2", sender_id=27, text="status", direct_command=True, metadata={}, extraction=""
     )
     assert (await svc.invoke(Context(svc, "interactive", [src]))).message == "busy"
+
+
+async def test_background_developer_checks_runtime_over_socket(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from pathlib import Path
+
+    from morrow import developer, lab
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(lab, "SOCKET_DIR", Path("."))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    store = Store(tmp_path)
+    with store.db:
+        store.set("poll_ok", 123)
+    (tmp_path / "versions").mkdir(exist_ok=True)
+    (tmp_path / "versions/active").write_text('["u14","app"]')
+    seen = {}
+
+    async def request(operation, callback, task):
+        for name in ("tools", "diagnostics", "development_status"):
+            reader, writer = await asyncio.open_unix_connection(callback)
+            writer.write((json.dumps(dict(name=name, args={})) + "\n").encode())
+            await writer.drain()
+            seen[name] = json.loads(await reader.readline())["result"]
+            writer.close()
+            await writer.wait_closed()
+        return "checked"
+
+    monkeypatch.setattr(lab, "request", request)
+    await developer.develop("inspect", root=tmp_path)
+    assert json.loads(seen["diagnostics"])["last_poll"] == "123"
+    assert json.loads(seen["development_status"])["active"] == "u14"
+    assert "apply_code" not in seen["tools"]
+
+
+async def test_delegated_developer_has_diagnostics_without_release_tools(tmp_path, monkeypatch):
+    from morrow.store import pack
+
+    cfg = Settings(telegram_owner_id=27, telegram_bot_token="fixture", self_edit=True)
+    svc = Service(cfg, Store(tmp_path), None, Agent(cfg))
+    src = dict(
+        id="u5", sender_id=27, text="inspect", direct_command=True, metadata={}, extraction=""
+    )
+    svc.store.db.execute("insert into sources values('u5',?,NULL)", (pack(src),))
+
+    async def owner(prompt, tools):
+        delegate = next(t for t in tools if t.name == "delegate")
+        return await delegate.ainvoke({"role": "developer", "task": "check version"})
+
+    async def worker(prompt, tools):
+        names = {t.name for t in tools}
+        assert {"diagnostics", "development_status", "edit_code"} <= names
+        assert "apply_code" not in names
+        return "checked"
+
+    monkeypatch.setattr("morrow.lab.turn", owner)
+    monkeypatch.setattr("morrow.agent.turn", worker)
+    assert "checked" in (await svc.invoke(Context(svc, "interactive", [src]))).message
